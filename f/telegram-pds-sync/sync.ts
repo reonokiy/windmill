@@ -12,11 +12,9 @@ import {
 import { fetchLinkCard, type ExternalEmbed } from "./og.ts";
 import { createSyncSecrets } from "./secrets.ts";
 import {
-  createWindmillStateStore,
-  findSyncedPost,
-  type StateStore,
+  createDatatableRepository,
   type SyncedPost,
-  type SyncState,
+  type SyncRepository,
 } from "./state.ts";
 import {
   downloadTelegramFile,
@@ -63,6 +61,8 @@ export type SyncOptions = {
   checkDeletedRecentCount?: number;
   /** Fetch OpenGraph link preview cards for link-only posts without images/video (default true). */
   enableLinkCards?: boolean;
+  /** Windmill Data Table name (default "main"). */
+  datatableName?: string;
 };
 
 export type SyncSummary = {
@@ -74,7 +74,7 @@ export type SyncSummary = {
 };
 
 export type SyncDeps = {
-  stateStore: StateStore;
+  repo: SyncRepository;
   pdsClient: PdsClient;
   botToken: string;
   channelId: string;
@@ -285,10 +285,10 @@ async function maybeBuildLinkCard(
   return fetchLinkCard(url, pdsClient, http);
 }
 
-function resolveReplyTarget(state: SyncState, msg: TelegramMessage) {
+async function resolveReplyTarget(repo: SyncRepository, msg: TelegramMessage) {
   const replyId = msg.reply_to_message?.message_id;
   if (!replyId) return undefined;
-  const parent = findSyncedPost(state, replyId);
+  const parent = await repo.findByMessageId(replyId);
   if (!parent || parent.deleted) return undefined;
   return { root: parent.root, tail: parent.tail };
 }
@@ -303,8 +303,9 @@ export async function syncTelegramToPds(
   const checkDeletedRecentCount = options.checkDeletedRecentCount ?? 20;
   const enableLinkCards = options.enableLinkCards ?? true;
 
-  const state = await deps.stateStore.load();
-  const updates = await fetchChannelUpdates(deps.botToken, state.updateOffset, http);
+  await deps.repo.init();
+  const currentOffset = await deps.repo.getOffset();
+  const updates = await fetchChannelUpdates(deps.botToken, currentOffset, http);
 
   const summary: SyncSummary = {
     updatesFetched: updates.length,
@@ -314,12 +315,11 @@ export async function syncTelegramToPds(
     skipped: 0,
   };
 
-  let stateDirty = false;
+  let nextOffset = currentOffset;
   if (updates.length > 0) {
     const maxUpdateId = Math.max(...updates.map(u => u.update_id));
-    if (maxUpdateId + 1 > state.updateOffset) {
-      state.updateOffset = maxUpdateId + 1;
-      stateDirty = true;
+    if (maxUpdateId + 1 > nextOffset) {
+      nextOffset = maxUpdateId + 1;
     }
   }
 
@@ -327,7 +327,7 @@ export async function syncTelegramToPds(
   const newPosts = collectNewPosts(updates, deps.channelId, forwardMode);
   for (const group of newPosts) {
     const msgId = group.primary.message_id;
-    if (findSyncedPost(state, msgId)) {
+    if (await deps.repo.findByMessageId(msgId)) {
       summary.skipped++;
       continue;
     }
@@ -358,7 +358,7 @@ export async function syncTelegramToPds(
     );
 
     const createdAt = new Date(group.primary.date * 1000).toISOString();
-    const replyTo = resolveReplyTarget(state, group.primary);
+    const replyTo = await resolveReplyTarget(deps.repo, group.primary);
     const published = await publishThread(deps.pdsClient, {
       text: group.text,
       links: group.links,
@@ -380,11 +380,7 @@ export async function syncTelegramToPds(
       ...(group.video ? { videoFileId: group.video.file_id } : {}),
       createdAt,
     };
-    state.posts[String(msgId)] = synced;
-    for (const extraId of group.extraIds) {
-      state.aliases[String(extraId)] = msgId;
-    }
-    stateDirty = true;
+    await deps.repo.upsertPost(synced);
     summary.created++;
   }
 
@@ -396,7 +392,7 @@ export async function syncTelegramToPds(
       summary.skipped++;
       continue;
     }
-    const existing = findSyncedPost(state, edited.message_id);
+    const existing = await deps.repo.findByMessageId(edited.message_id);
     if (!existing || existing.deleted) {
       summary.skipped++;
       continue;
@@ -429,7 +425,7 @@ export async function syncTelegramToPds(
       existing.posts.push(...correction.posts);
       existing.tail = correction.tail;
       existing.text = newText;
-      stateDirty = true;
+      await deps.repo.upsertPost(existing);
       summary.edited++;
     } else {
       for (const ref of existing.posts) {
@@ -456,7 +452,7 @@ export async function syncTelegramToPds(
         deps.pdsClient,
         http,
       );
-      const replyTo = resolveReplyTarget(state, edited);
+      const replyTo = await resolveReplyTarget(deps.repo, edited);
       const published = await publishThread(deps.pdsClient, {
         text: newText,
         links: newLinks,
@@ -472,7 +468,7 @@ export async function syncTelegramToPds(
       existing.text = newText;
       existing.photoFileIds = newPhotoIds;
       if (newVideoId) existing.videoFileId = newVideoId;
-      stateDirty = true;
+      await deps.repo.upsertPost(existing);
       summary.edited++;
     }
   }
@@ -481,10 +477,7 @@ export async function syncTelegramToPds(
   const channelUsername = options.channelUsername?.trim() ||
     (deps.channelId.trim().startsWith("@") ? deps.channelId.trim() : "");
   if (checkDeletedRecentCount > 0) {
-    const recentActive = Object.values(state.posts)
-      .filter(p => !p.deleted)
-      .sort((a, b) => b.tgMessageId - a.tgMessageId)
-      .slice(0, checkDeletedRecentCount);
+    const recentActive = await deps.repo.listRecentActive(checkDeletedRecentCount);
 
     for (const post of recentActive) {
       const deleted = channelUsername
@@ -495,13 +488,13 @@ export async function syncTelegramToPds(
         await deps.pdsClient.deletePost(ref.rkey);
       }
       post.deleted = true;
-      stateDirty = true;
+      await deps.repo.upsertPost(post);
       summary.deleted++;
     }
   }
 
-  if (stateDirty) {
-    await deps.stateStore.save(state);
+  if (nextOffset > currentOffset) {
+    await deps.repo.setOffset(nextOffset);
   }
   return summary;
 }
@@ -513,6 +506,7 @@ export async function main(
   channelUsername = "",
   checkDeletedRecentCount = 20,
   enableLinkCards = true,
+  datatableName = "main",
 ): Promise<SyncSummary> {
   const secrets = createSyncSecrets();
   const [botToken, channelId, pdsIdentifier, pdsAppPassword] = await Promise.all([
@@ -528,9 +522,9 @@ export async function main(
     appPassword: pdsAppPassword,
   });
 
-  const stateStore = createWindmillStateStore(channelId);
+  const repo = createDatatableRepository(channelId, datatableName);
   return syncTelegramToPds(
-    { pdsUrl, editMode, forwardMode, channelUsername, checkDeletedRecentCount, enableLinkCards },
-    { stateStore, pdsClient, botToken, channelId },
+    { pdsUrl, editMode, forwardMode, channelUsername, checkDeletedRecentCount, enableLinkCards, datatableName },
+    { repo, pdsClient, botToken, channelId },
   );
 }

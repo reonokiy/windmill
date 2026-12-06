@@ -11,5 +11,6 @@ args:
   channelUsername: ''
   checkDeletedRecentCount: 20
   enableLinkCards: true
+  datatableName: main
 enabled: false
 no_flow_overlap: true
