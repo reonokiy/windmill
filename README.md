@@ -131,6 +131,8 @@ Secrets never use blob storage. See `f/us-equity-monitor/secrets.ts` for the rea
 
 - [US equity monitor](f/us-equity-monitor/README.md): five-minute equity research
   using a custom pi loop, Codex OAuth, and market-data tools; sends quotes and a short opinion to Telegram.
+- [Telegram PDS sync](f/telegram-pds-sync/README.md): one-minute Telegram channel
+  mirror to `https://pds.nokiy.net` supporting threads, media groups, replies, edits, and public-channel deletion sync.
 
 ## Local development
 

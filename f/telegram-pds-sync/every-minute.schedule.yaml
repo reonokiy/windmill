@@ -1,0 +1,13 @@
+summary: Sync Telegram channel posts, replies, edits, and deletions to PDS every minute
+schedule: '0 * * * * *'
+timezone: UTC
+cron_version: v2
+script_path: f/telegram-pds-sync/sync
+is_flow: false
+args:
+  pdsUrl: https://pds.nokiy.net
+  editMode: replace
+  channelUsername: ''
+  checkDeletedRecentCount: 20
+enabled: false
+no_flow_overlap: true
