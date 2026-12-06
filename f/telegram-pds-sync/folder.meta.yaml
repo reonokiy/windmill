@@ -1,0 +1,6 @@
+summary: Sync Telegram channel posts, replies, edits, and deletions to a self-hosted AT Protocol PDS
+display_name: Telegram PDS sync
+owners:
+  - u/reonokiy
+extra_perms:
+  u/reonokiy: true
