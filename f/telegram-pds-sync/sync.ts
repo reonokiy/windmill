@@ -20,6 +20,7 @@ import {
   fetchChannelUpdates,
   isPublicChannelPostDeleted,
   selectBestPhoto,
+  type TelegramForwardOrigin,
   type TelegramMessage,
   type TelegramPhotoSize,
   type TelegramUpdate,
@@ -27,6 +28,7 @@ import {
 import type { BlobStore } from "../lib/blob.ts";
 
 export type EditMode = "replace" | "reply" | "ignore";
+export type ForwardMode = "attribute" | "raw" | "skip";
 
 export type SyncOptions = {
   /** Base URL of your AT Protocol PDS (e.g. https://pds.nokiy.net). */
@@ -38,6 +40,13 @@ export type SyncOptions = {
    * - "ignore": ignore edits
    */
   editMode?: EditMode;
+  /**
+   * How to handle forwarded messages in the Telegram channel:
+   * - "attribute": prepend original author/channel and t.me link when available (default)
+   * - "raw": post text/media without attribution prefix
+   * - "skip": ignore forwarded messages
+   */
+  forwardMode?: ForwardMode;
   /**
    * Optional public Telegram channel @username (without or with @) to enable
    * automatic delete detection via t.me/<username>/<id>?embed=1.
@@ -70,8 +79,32 @@ function matchesChannel(msg: TelegramMessage, channelId: string): boolean {
   return false;
 }
 
-function extractText(msg: TelegramMessage): string {
-  return (msg.text ?? msg.caption ?? "").trim();
+export function formatForwardHeader(origin: TelegramForwardOrigin): string {
+  switch (origin.type) {
+    case "channel": {
+      const label = origin.chat.title?.trim() || (origin.chat.username ? `@${origin.chat.username}` : "频道");
+      const link = origin.chat.username ? `\nhttps://t.me/${origin.chat.username}/${origin.message_id}` : "";
+      return `转发自 ${label}${link}`;
+    }
+    case "chat": {
+      const label = origin.sender_chat.title?.trim() || (origin.sender_chat.username ? `@${origin.sender_chat.username}` : "群组");
+      return `转发自 ${label}`;
+    }
+    case "user": {
+      const name = [origin.sender_user.first_name, origin.sender_user.last_name].filter(Boolean).join(" ").trim();
+      const label = name || (origin.sender_user.username ? `@${origin.sender_user.username}` : "用户");
+      return `转发自 ${label}`;
+    }
+    case "hidden_user":
+      return `转发自 ${origin.sender_user_name.trim() || "用户"}`;
+  }
+}
+
+function extractText(msg: TelegramMessage, forwardMode: ForwardMode): string {
+  const body = (msg.text ?? msg.caption ?? "").trim();
+  if (forwardMode !== "attribute" || !msg.forward_origin) return body;
+  const header = formatForwardHeader(msg.forward_origin);
+  return body ? `${header}\n\n${body}` : header;
 }
 
 type PendingGroup = {
@@ -81,14 +114,15 @@ type PendingGroup = {
   photos: TelegramPhotoSize[];
 };
 
-function collectNewPosts(updates: TelegramUpdate[], channelId: string): PendingGroup[] {
+function collectNewPosts(updates: TelegramUpdate[], channelId: string, forwardMode: ForwardMode): PendingGroup[] {
   const groups: PendingGroup[] = [];
   const byMediaGroup = new Map<string, PendingGroup>();
 
   for (const update of updates) {
     const msg = update.channel_post;
     if (!msg || !matchesChannel(msg, channelId)) continue;
-    const text = extractText(msg);
+    if (forwardMode === "skip" && msg.forward_origin) continue;
+    const text = extractText(msg, forwardMode);
     const photo = selectBestPhoto(msg.photo);
 
     if (msg.media_group_id) {
@@ -171,6 +205,7 @@ export async function syncTelegramToPds(
 ): Promise<SyncSummary> {
   const http = deps.http ?? fetch;
   const editMode: EditMode = options.editMode ?? "replace";
+  const forwardMode: ForwardMode = options.forwardMode ?? "attribute";
   const checkDeletedRecentCount = options.checkDeletedRecentCount ?? 20;
 
   const state = await loadState(deps.storage);
@@ -194,7 +229,7 @@ export async function syncTelegramToPds(
   }
 
   // 1. Process new channel_post messages (with media group merging and reply threading).
-  const newPosts = collectNewPosts(updates, deps.channelId);
+  const newPosts = collectNewPosts(updates, deps.channelId, forwardMode);
   for (const group of newPosts) {
     const msgId = group.primary.message_id;
     if (findSyncedPost(state, msgId)) {
@@ -252,7 +287,7 @@ export async function syncTelegramToPds(
       summary.skipped++;
       continue;
     }
-    const newText = extractText(edited);
+    const newText = extractText(edited, forwardMode);
     const editedPhoto = selectBestPhoto(edited.photo);
     const newPhotoIds = editedPhoto
       ? [editedPhoto.file_id, ...existing.photoFileIds.slice(1)]
@@ -327,6 +362,7 @@ export async function syncTelegramToPds(
 export async function main(
   pdsUrl = "https://pds.nokiy.net",
   editMode: EditMode = "replace",
+  forwardMode: ForwardMode = "attribute",
   channelUsername = "",
   checkDeletedRecentCount = 20,
 ): Promise<SyncSummary> {
@@ -346,7 +382,7 @@ export async function main(
 
   return withStorage(storage =>
     syncTelegramToPds(
-      { pdsUrl, editMode, channelUsername, checkDeletedRecentCount },
+      { pdsUrl, editMode, forwardMode, channelUsername, checkDeletedRecentCount },
       { storage, pdsClient, botToken, channelId },
     ),
   );

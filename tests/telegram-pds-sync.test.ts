@@ -304,4 +304,58 @@ describe("telegram-pds-sync", () => {
     const state = await loadState(storage);
     expect(state.posts["201"].deleted).toBe(true);
   });
+
+  test("prepends forward attribution with original link in attribute mode and skips in skip mode", async () => {
+    const storage = createMemoryBlobStore();
+    const pds = createMockPds();
+
+    const updates: TelegramUpdate[] = [
+      {
+        update_id: 30,
+        channel_post: {
+          message_id: 301,
+          date: 1700000300,
+          chat: { id: -1001234567890, type: "channel", username: "mychan" },
+          text: "Forwarded body",
+          forward_origin: {
+            type: "channel",
+            date: 1700000250,
+            chat: { id: -1009999999, title: "Source Channel", username: "sourcechan" },
+            message_id: 88,
+          },
+        },
+      },
+      {
+        update_id: 31,
+        channel_post: {
+          message_id: 302,
+          date: 1700000310,
+          chat: { id: -1001234567890, type: "channel", username: "mychan" },
+          text: "From hidden user",
+          forward_origin: {
+            type: "hidden_user",
+            date: 1700000260,
+            sender_user_name: "Alice",
+          },
+        },
+      },
+    ];
+
+    const attrSummary = await syncTelegramToPds(
+      { forwardMode: "attribute", checkDeletedRecentCount: 0 },
+      { storage, pdsClient: pds.client, botToken, channelId, http: createMockFetch({ updates }) },
+    );
+    expect(attrSummary.created).toBe(2);
+    expect(pds.created[0].text).toBe("转发自 Source Channel\nhttps://t.me/sourcechan/88\n\nForwarded body");
+    expect(pds.created[1].text).toBe("转发自 Alice\n\nFrom hidden user");
+
+    const skipStorage = createMemoryBlobStore();
+    const skipPds = createMockPds();
+    const skipSummary = await syncTelegramToPds(
+      { forwardMode: "skip", checkDeletedRecentCount: 0 },
+      { storage: skipStorage, pdsClient: skipPds.client, botToken, channelId, http: createMockFetch({ updates }) },
+    );
+    expect(skipSummary.created).toBe(0);
+    expect(skipPds.created.length).toBe(0);
+  });
 });

@@ -13,6 +13,12 @@ self-hosted AT Protocol PDS (`https://pds.nokiy.net`).
   into chained Bluesky thread replies, preserving URL and `#hashtag` facets.
 - **Reply sync**: Replies to earlier channel posts are threaded under the
   original Bluesky post's `root` and `tail`.
+- **Forward attribution (`forwardMode`)**:
+  - `attribute` (default): Prepends `转发自 <channel/author>` and the original
+    `https://t.me/<username>/<message_id>` link when forwarded from a public
+    channel.
+  - `raw`: Posts forwarded content without a source prefix.
+  - `skip`: Skips forwarded messages.
 - **Edit sync (`editMode`)**:
   - `replace` (default): Deletes the previous Bluesky post(s) and reposts the
     updated content (ATProto `app.bsky.feed.post` records are immutable).

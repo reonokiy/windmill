@@ -7,6 +7,31 @@ export type TelegramPhotoSize = {
   file_size?: number;
 };
 
+export type TelegramForwardOrigin =
+  | {
+      type: "channel";
+      date: number;
+      chat: { id: number; title?: string; username?: string };
+      message_id: number;
+      author_signature?: string;
+    }
+  | {
+      type: "chat";
+      date: number;
+      sender_chat: { id: number; title?: string; username?: string };
+      author_signature?: string;
+    }
+  | {
+      type: "user";
+      date: number;
+      sender_user: { id: number; first_name: string; last_name?: string; username?: string };
+    }
+  | {
+      type: "hidden_user";
+      date: number;
+      sender_user_name: string;
+    };
+
 export type TelegramMessage = {
   message_id: number;
   date: number;
@@ -17,6 +42,7 @@ export type TelegramMessage = {
   media_group_id?: string;
   photo?: TelegramPhotoSize[];
   reply_to_message?: { message_id: number; chat?: { id: number } };
+  forward_origin?: TelegramForwardOrigin;
 };
 
 export type TelegramUpdate = {
