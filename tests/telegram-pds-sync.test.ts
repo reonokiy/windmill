@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { BlobStore } from "../f/lib/blob.ts";
 import {
   countGraphemes,
   extractFacets,
@@ -13,51 +12,17 @@ import {
 } from "../f/telegram-pds-sync/atproto.ts";
 import { isSafePublicUrl, parseOpenGraph, type ExternalEmbed } from "../f/telegram-pds-sync/og.ts";
 import { syncTelegramToPds } from "../f/telegram-pds-sync/sync.ts";
-import { loadState } from "../f/telegram-pds-sync/state.ts";
+import { emptyState, parseState, type StateStore, type SyncState } from "../f/telegram-pds-sync/state.ts";
 import { selectBestPhoto, type TelegramUpdate } from "../f/telegram-pds-sync/telegram.ts";
 
-function createMemoryBlobStore(): BlobStore {
-  const map = new Map<string, Uint8Array>();
-  const notFound = (path: string) => Object.assign(new Error(`NoSuchKey: ${path}`), { code: "NoSuchKey" });
+function createMemoryStateStore(): StateStore {
+  let current: SyncState = emptyState();
   return {
-    prefix: "apps/telegram-pds-sync/",
-    key: (path: string) => `apps/telegram-pds-sync/${path}`,
-    async write(path, data) {
-      const bytes = typeof data === "string"
-        ? new TextEncoder().encode(data)
-        : data instanceof Uint8Array
-          ? data
-          : new Uint8Array(data);
-      map.set(path, bytes);
-      return bytes.byteLength;
+    async load() {
+      return parseState(JSON.parse(JSON.stringify(current)));
     },
-    async writeText(path, text) {
-      const bytes = new TextEncoder().encode(text);
-      map.set(path, bytes);
-      return bytes.byteLength;
-    },
-    async writeJson(path, value) {
-      const bytes = new TextEncoder().encode(JSON.stringify(value));
-      map.set(path, bytes);
-      return bytes.byteLength;
-    },
-    async readBytes(path) {
-      const bytes = map.get(path);
-      if (!bytes) throw notFound(path);
-      return bytes;
-    },
-    async readText(path) {
-      const bytes = map.get(path);
-      if (!bytes) throw notFound(path);
-      return new TextDecoder().decode(bytes);
-    },
-    async readJson<T>(path: string) {
-      const bytes = map.get(path);
-      if (!bytes) throw notFound(path);
-      return JSON.parse(new TextDecoder().decode(bytes)) as T;
-    },
-    async delete(path) {
-      map.delete(path);
+    async save(state) {
+      current = JSON.parse(JSON.stringify(state)) as SyncState;
     },
   };
 }
@@ -210,7 +175,7 @@ describe("telegram-pds-sync", () => {
   const channelId = "-1001234567890";
 
   test("syncs new post, media group, and reply threading", async () => {
-    const storage = createMemoryBlobStore();
+    const stateStore = createMemoryStateStore();
     const pds = createMockPds();
     const imgBytes = new Uint8Array([1, 2, 3, 4]);
 
@@ -251,7 +216,7 @@ describe("telegram-pds-sync", () => {
     const summary = await syncTelegramToPds(
       { editMode: "replace", checkDeletedRecentCount: 0 },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,
@@ -271,20 +236,20 @@ describe("telegram-pds-sync", () => {
     expect(pds.created[1].reply?.root.uri).toBe("at://did:plc:testuser/app.bsky.feed.post/rkey-1");
     expect(pds.created[1].reply?.parent.uri).toBe("at://did:plc:testuser/app.bsky.feed.post/rkey-1");
 
-    const state = await loadState(storage);
+    const state = await stateStore.load();
     expect(state.updateOffset).toBe(13);
     expect(state.aliases["102"]).toBe(101);
   });
 
   test("syncs edits in replace mode and detects public channel deletions", async () => {
-    const storage = createMemoryBlobStore();
+    const stateStore = createMemoryStateStore();
     const pds = createMockPds();
 
     // First run: publish message 201.
     await syncTelegramToPds(
       { editMode: "replace", channelUsername: "mychan", checkDeletedRecentCount: 5 },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,
@@ -309,7 +274,7 @@ describe("telegram-pds-sync", () => {
     const editSummary = await syncTelegramToPds(
       { editMode: "replace", channelUsername: "mychan", checkDeletedRecentCount: 5 },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,
@@ -337,7 +302,7 @@ describe("telegram-pds-sync", () => {
     const delSummary = await syncTelegramToPds(
       { editMode: "replace", channelUsername: "mychan", checkDeletedRecentCount: 5 },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,
@@ -349,12 +314,12 @@ describe("telegram-pds-sync", () => {
     );
     expect(delSummary.deleted).toBe(1);
     expect(pds.deleted).toEqual(["rkey-1", "rkey-2"]);
-    const state = await loadState(storage);
+    const state = await stateStore.load();
     expect(state.posts["201"].deleted).toBe(true);
   });
 
   test("prepends forward attribution with original link in attribute mode and skips in skip mode", async () => {
-    const storage = createMemoryBlobStore();
+    const stateStore = createMemoryStateStore();
     const pds = createMockPds();
 
     const updates: TelegramUpdate[] = [
@@ -391,17 +356,17 @@ describe("telegram-pds-sync", () => {
 
     const attrSummary = await syncTelegramToPds(
       { forwardMode: "attribute", checkDeletedRecentCount: 0 },
-      { storage, pdsClient: pds.client, botToken, channelId, http: createMockFetch({ updates }) },
+      { stateStore, pdsClient: pds.client, botToken, channelId, http: createMockFetch({ updates }) },
     );
     expect(attrSummary.created).toBe(2);
     expect(pds.created[0].text).toBe("转发自 Source Channel\nhttps://t.me/sourcechan/88\n\nForwarded body");
     expect(pds.created[1].text).toBe("转发自 Alice\n\nFrom hidden user");
 
-    const skipStorage = createMemoryBlobStore();
+    const skipStateStore = createMemoryStateStore();
     const skipPds = createMockPds();
     const skipSummary = await syncTelegramToPds(
       { forwardMode: "skip", checkDeletedRecentCount: 0 },
-      { storage: skipStorage, pdsClient: skipPds.client, botToken, channelId, http: createMockFetch({ updates }) },
+      { stateStore: skipStateStore, pdsClient: skipPds.client, botToken, channelId, http: createMockFetch({ updates }) },
     );
     expect(skipSummary.created).toBe(0);
     expect(skipPds.created.length).toBe(0);
@@ -416,7 +381,7 @@ describe("telegram-pds-sync", () => {
     );
     expect(og).toEqual({ title: "Hello & World", description: "Desc", imageUrl: "https://example.com/cover.png" });
 
-    const storage = createMemoryBlobStore();
+    const stateStore = createMemoryStateStore();
     const pds = createMockPds();
     const thumbBytes = new Uint8Array([9, 8, 7]);
     const videoBytes = new Uint8Array([1, 2, 3, 4, 5]);
@@ -447,7 +412,7 @@ describe("telegram-pds-sync", () => {
     const summary = await syncTelegramToPds(
       { checkDeletedRecentCount: 0, enableLinkCards: true },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,
@@ -480,7 +445,7 @@ describe("telegram-pds-sync", () => {
     const delSummary = await syncTelegramToPds(
       { checkDeletedRecentCount: 5 },
       {
-        storage,
+        stateStore,
         pdsClient: pds.client,
         botToken,
         channelId,

@@ -12,13 +12,12 @@ import {
 import { fetchLinkCard, type ExternalEmbed } from "./og.ts";
 import { createSyncSecrets } from "./secrets.ts";
 import {
+  createWindmillStateStore,
   findSyncedPost,
-  loadState,
-  saveState,
+  type StateStore,
   type SyncedPost,
   type SyncState,
 } from "./state.ts";
-import { withStorage } from "./storage.ts";
 import {
   downloadTelegramFile,
   fetchChannelUpdates,
@@ -33,7 +32,6 @@ import {
   type TelegramUpdate,
   type TelegramVideo,
 } from "./telegram.ts";
-import type { BlobStore } from "../lib/blob.ts";
 
 export type EditMode = "replace" | "reply" | "ignore";
 export type ForwardMode = "attribute" | "raw" | "skip";
@@ -76,7 +74,7 @@ export type SyncSummary = {
 };
 
 export type SyncDeps = {
-  storage: BlobStore;
+  stateStore: StateStore;
   pdsClient: PdsClient;
   botToken: string;
   channelId: string;
@@ -305,7 +303,7 @@ export async function syncTelegramToPds(
   const checkDeletedRecentCount = options.checkDeletedRecentCount ?? 20;
   const enableLinkCards = options.enableLinkCards ?? true;
 
-  const state = await loadState(deps.storage);
+  const state = await deps.stateStore.load();
   const updates = await fetchChannelUpdates(deps.botToken, state.updateOffset, http);
 
   const summary: SyncSummary = {
@@ -503,7 +501,7 @@ export async function syncTelegramToPds(
   }
 
   if (stateDirty) {
-    await saveState(deps.storage, state);
+    await deps.stateStore.save(state);
   }
   return summary;
 }
@@ -530,10 +528,9 @@ export async function main(
     appPassword: pdsAppPassword,
   });
 
-  return withStorage(storage =>
-    syncTelegramToPds(
-      { pdsUrl, editMode, forwardMode, channelUsername, checkDeletedRecentCount, enableLinkCards },
-      { storage, pdsClient, botToken, channelId },
-    ),
+  const stateStore = createWindmillStateStore(channelId);
+  return syncTelegramToPds(
+    { pdsUrl, editMode, forwardMode, channelUsername, checkDeletedRecentCount, enableLinkCards },
+    { stateStore, pdsClient, botToken, channelId },
   );
 }

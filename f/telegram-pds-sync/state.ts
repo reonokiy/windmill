@@ -1,4 +1,4 @@
-import type { BlobStore } from "../lib/blob.ts";
+import { getState, setState } from "windmill-client";
 
 export type PostRef = {
   uri: string;
@@ -39,29 +39,42 @@ export type SyncState = {
   aliases: Record<string, number>;
 };
 
-const STATE_PATH = "data/state.json";
+export interface StateStore {
+  load(): Promise<SyncState>;
+  save(state: SyncState): Promise<void>;
+}
 
 export function emptyState(): SyncState {
   return { version: 1, updateOffset: 0, posts: {}, aliases: {} };
 }
 
-export async function loadState(storage: BlobStore): Promise<SyncState> {
-  try {
-    const raw = await storage.readJson<SyncState>(STATE_PATH);
-    if (!raw || raw.version !== 1 || typeof raw.updateOffset !== "number" || !raw.posts || !raw.aliases) {
-      throw new Error("Invalid telegram-pds-sync state format");
-    }
-    return raw;
-  } catch (err) {
-    if (err && typeof err === "object" && (err as { code?: string }).code === "NoSuchKey") {
-      return emptyState();
-    }
-    throw err;
+export function parseState(raw: unknown): SyncState {
+  if (raw == null) return emptyState();
+  const state = raw as Partial<SyncState>;
+  if (
+    state.version !== 1 ||
+    typeof state.updateOffset !== "number" ||
+    !state.posts ||
+    typeof state.posts !== "object" ||
+    !state.aliases ||
+    typeof state.aliases !== "object"
+  ) {
+    throw new Error("Invalid telegram-pds-sync state format");
   }
+  return state as SyncState;
 }
 
-export async function saveState(storage: BlobStore, state: SyncState): Promise<void> {
-  await storage.writeJson(STATE_PATH, state);
+/** Persists sync cursor and message mapping in Windmill's internal PostgreSQL state store. */
+export function createWindmillStateStore(channelId: string): StateStore {
+  const path = `f/telegram-pds-sync/state_${Buffer.from(channelId.trim()).toString("hex")}`;
+  return {
+    async load() {
+      return parseState(await getState(path));
+    },
+    async save(state) {
+      await setState(state, path);
+    },
+  };
 }
 
 export function resolvePrimaryId(state: SyncState, tgMessageId: number): number | undefined {

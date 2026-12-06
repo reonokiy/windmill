@@ -38,8 +38,9 @@ self-hosted AT Protocol PDS (`https://pds.nokiy.net`).
   - Private channels (`channelUsername` empty): probes with a no-op
     `setMessageReaction(reaction: [])`, treating `message to react not found` as
     deleted without altering existing messages.
-- **State persistence**: Stored at `apps/telegram-pds-sync/data/state.json` via
-  `withBlob("telegram-pds-sync", ...)`.
+- **State persistence**: Stored in Windmill's internal PostgreSQL state store
+  (`getState` / `setState` scoped per channel ID), avoiding external B2 reads on
+  every 1-minute poll.
 
 ## Windmill Setup
 
