@@ -1,8 +1,10 @@
+import type { ExternalEmbed } from "./og.ts";
 import type { PostRef } from "./state.ts";
 
 export const MAX_POST_GRAPHEMES = 300;
 export const MAX_BLUESKY_IMAGE_BYTES = 976_560; // ~953 KiB, safely under Bluesky's 1,000,000-byte limit.
 export const MAX_BLUESKY_IMAGES = 4;
+export const MAX_TELEGRAM_BOT_VIDEO_BYTES = 20 * 1024 * 1024; // Telegram Bot API getFile 20 MB limit.
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const textEncoder = new TextEncoder();
@@ -26,34 +28,92 @@ function sliceGraphemes(text: string, limit: number): { head: string; rest: stri
   return { head: text.slice(0, splitIndex), rest: text.slice(splitIndex) };
 }
 
-/** Splits text into Bluesky-safe chunks (<= maxGraphemes) preferring paragraph/line/word boundaries. */
-export function splitIntoThreadChunks(input: string, maxGraphemes = MAX_POST_GRAPHEMES): string[] {
+export type TextLinkSpan = {
+  /** UTF-16 start offset in the text string (matching Telegram entity offsets). */
+  offset: number;
+  /** UTF-16 length in the text string. */
+  length: number;
+  url: string;
+};
+
+export type ThreadChunk = {
+  text: string;
+  links: TextLinkSpan[];
+};
+
+/** Splits text into Bluesky-safe chunks (<= maxGraphemes) while preserving UTF-16 text_link spans. */
+export function splitIntoThreadChunksWithLinks(
+  input: string,
+  links: TextLinkSpan[] = [],
+  maxGraphemes = MAX_POST_GRAPHEMES,
+): ThreadChunk[] {
+  const leadingTrim = input.length - input.trimStart().length;
   const normalized = input.trim();
   if (!normalized) return [];
-  if (countGraphemes(normalized) <= maxGraphemes) return [normalized];
 
-  const chunks: string[] = [];
-  let remaining = normalized;
-  while (remaining.length > 0) {
+  const shiftedLinks = links
+    .map(l => ({ ...l, offset: l.offset - leadingTrim }))
+    .filter(l => l.length > 0 && l.offset >= 0 && l.offset + l.length <= normalized.length);
+
+  if (countGraphemes(normalized) <= maxGraphemes) {
+    return [{ text: normalized, links: shiftedLinks }];
+  }
+
+  const chunks: ThreadChunk[] = [];
+  let cursor = 0;
+
+  while (cursor < normalized.length) {
+    while (cursor < normalized.length && /\s/.test(normalized[cursor])) cursor++;
+    if (cursor >= normalized.length) break;
+
+    const remaining = normalized.slice(cursor);
+    let cutLen: number;
     if (countGraphemes(remaining) <= maxGraphemes) {
-      chunks.push(remaining);
-      break;
+      cutLen = remaining.length;
+    } else {
+      const { head } = sliceGraphemes(remaining, maxGraphemes);
+      const minBreak = Math.floor(head.length * 0.5);
+      let cut = -1;
+      for (const sep of ["\n\n", "\n", "。", ". ", "! ", "? ", "！", "？", " "]) {
+        const idx = head.lastIndexOf(sep);
+        if (idx >= minBreak) {
+          cut = idx + sep.length;
+          break;
+        }
+      }
+      cutLen = cut > 0 ? cut : head.length;
     }
-    const { head } = sliceGraphemes(remaining, maxGraphemes);
-    const minBreak = Math.floor(head.length * 0.5);
-    let cut = -1;
-    for (const sep of ["\n\n", "\n", "。", ". ", "! ", "? ", "！", "？", " "]) {
-      const idx = head.lastIndexOf(sep);
-      if (idx >= minBreak) {
-        cut = idx + sep.length;
-        break;
+
+    const rawSlice = normalized.slice(cursor, cursor + cutLen);
+    const chunkText = rawSlice.trimEnd();
+    const chunkStart = cursor;
+    const chunkEnd = cursor + chunkText.length;
+
+    const chunkLinks: TextLinkSpan[] = [];
+    for (const link of shiftedLinks) {
+      const overlapStart = Math.max(link.offset, chunkStart);
+      const overlapEnd = Math.min(link.offset + link.length, chunkEnd);
+      if (overlapEnd > overlapStart) {
+        chunkLinks.push({
+          offset: overlapStart - chunkStart,
+          length: overlapEnd - overlapStart,
+          url: link.url,
+        });
       }
     }
-    if (cut <= 0) cut = head.length;
-    chunks.push(remaining.slice(0, cut).trimEnd());
-    remaining = remaining.slice(cut).trimStart();
+
+    if (chunkText) {
+      chunks.push({ text: chunkText, links: chunkLinks });
+    }
+    cursor += cutLen;
   }
-  return chunks.filter(Boolean);
+
+  return chunks;
+}
+
+/** Convenience wrapper returning only chunk strings. */
+export function splitIntoThreadChunks(input: string, maxGraphemes = MAX_POST_GRAPHEMES): string[] {
+  return splitIntoThreadChunksWithLinks(input, [], maxGraphemes).map(c => c.text);
 }
 
 export type Facet = {
@@ -68,9 +128,25 @@ function byteLength(text: string): number {
   return textEncoder.encode(text).byteLength;
 }
 
-/** Extracts URL and #hashtag facets with exact UTF-8 byte offsets required by ATProto. */
-export function extractFacets(text: string): Facet[] {
+function overlaps(facets: Facet[], start: number, end: number): boolean {
+  return facets.some(f => start < f.index.byteEnd && end > f.index.byteStart);
+}
+
+/** Extracts explicit text_link entities, plain URLs, and #hashtags with exact UTF-8 byte offsets. */
+export function extractFacets(text: string, explicitLinks: TextLinkSpan[] = []): Facet[] {
   const facets: Facet[] = [];
+
+  for (const link of explicitLinks) {
+    if (link.offset < 0 || link.length <= 0 || link.offset + link.length > text.length) continue;
+    const byteStart = byteLength(text.slice(0, link.offset));
+    const byteEnd = byteStart + byteLength(text.slice(link.offset, link.offset + link.length));
+    if (byteEnd > byteStart && !overlaps(facets, byteStart, byteEnd)) {
+      facets.push({
+        index: { byteStart, byteEnd },
+        features: [{ $type: "app.bsky.richtext.facet#link", uri: link.url }],
+      });
+    }
+  }
 
   const urlRegex = /https?:\/\/[^\s<>"')\]]+/g;
   for (const match of text.matchAll(urlRegex)) {
@@ -80,6 +156,7 @@ export function extractFacets(text: string): Facet[] {
     const startChar = match.index ?? 0;
     const byteStart = byteLength(text.slice(0, startChar));
     const byteEnd = byteStart + byteLength(cleaned);
+    if (overlaps(facets, byteStart, byteEnd)) continue;
     facets.push({
       index: { byteStart, byteEnd },
       features: [{ $type: "app.bsky.richtext.facet#link", uri: cleaned }],
@@ -94,8 +171,7 @@ export function extractFacets(text: string): Facet[] {
     const startChar = (match.index ?? 0) + match[0].indexOf(full);
     const byteStart = byteLength(text.slice(0, startChar));
     const byteEnd = byteStart + byteLength(full);
-    // Avoid overlapping a URL fragment (#anchor).
-    if (facets.some(f => byteStart >= f.index.byteStart && byteStart < f.index.byteEnd)) continue;
+    if (overlaps(facets, byteStart, byteEnd)) continue;
     facets.push({
       index: { byteStart, byteEnd },
       features: [{ $type: "app.bsky.richtext.facet#tag", tag }],
@@ -119,6 +195,12 @@ export type UploadedImage = {
   aspectRatio?: { width: number; height: number };
 };
 
+export type UploadedVideo = {
+  blob: BlobRef;
+  alt?: string;
+  aspectRatio?: { width: number; height: number };
+};
+
 export type ReplyRef = {
   root: { uri: string; cid: string };
   parent: { uri: string; cid: string };
@@ -127,11 +209,15 @@ export type ReplyRef = {
 export interface PdsClient {
   readonly did: string;
   uploadBlob(bytes: Uint8Array, mimeType: string): Promise<BlobRef>;
+  uploadVideo(bytes: Uint8Array, mimeType: string, filename: string): Promise<BlobRef>;
   createPost(input: {
     text: string;
     createdAt: string;
+    links?: TextLinkSpan[];
     reply?: ReplyRef;
     images?: UploadedImage[];
+    video?: UploadedVideo;
+    external?: ExternalEmbed;
   }): Promise<PostRef>;
   deletePost(rkey: string): Promise<void>;
 }
@@ -147,9 +233,12 @@ export async function createPdsClient(options: {
   pdsUrl: string;
   identifier: string;
   appPassword: string;
+  videoServiceUrl?: string;
   http?: typeof fetch;
 }): Promise<PdsClient> {
   const baseUrl = options.pdsUrl.replace(/\/+$/, "");
+  const pdsHost = new URL(baseUrl).hostname;
+  const videoServiceUrl = (options.videoServiceUrl ?? "https://video.bsky.app").replace(/\/+$/, "");
   const http = options.http ?? fetch;
 
   const sessionRes = await http(`${baseUrl}/xrpc/com.atproto.server.createSession`, {
@@ -188,8 +277,63 @@ export async function createPdsClient(options: {
       return data.blob;
     },
 
-    async createPost({ text, createdAt, reply, images }) {
-      const facets = extractFacets(text);
+    async uploadVideo(bytes, mimeType, filename) {
+      if (bytes.byteLength > MAX_TELEGRAM_BOT_VIDEO_BYTES) {
+        throw new Error(`Video size ${bytes.byteLength} exceeds limit`);
+      }
+      const exp = Math.floor(Date.now() / 1000) + 1800;
+      const authUrl = `${baseUrl}/xrpc/com.atproto.server.getServiceAuth?aud=${encodeURIComponent(`did:web:${pdsHost}`)}&lxm=com.atproto.repo.uploadBlob&exp=${exp}`;
+      const authRes = await http(authUrl, {
+        headers: { Authorization: `Bearer ${accessJwt}` },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!authRes.ok) throw new Error(`PDS getServiceAuth failed with HTTP ${authRes.status}`);
+      const authData = (await authRes.json()) as { token?: string };
+      if (!authData.token) throw new Error("PDS getServiceAuth returned no token");
+
+      const uploadUrl = `${videoServiceUrl}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(did)}&name=${encodeURIComponent(filename)}`;
+      const uploadRes = await http(uploadUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authData.token}`,
+          "Content-Type": mimeType,
+        },
+        body: new Blob([bytes as BlobPart], { type: mimeType }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const uploadBody = (await uploadRes.json().catch(() => ({}))) as {
+        jobId?: string;
+        jobStatus?: { jobId?: string; state?: string; blob?: BlobRef; error?: string };
+      };
+      if (!uploadRes.ok && uploadRes.status !== 409) {
+        throw new Error(`Bluesky uploadVideo failed with HTTP ${uploadRes.status}`);
+      }
+      if (uploadBody.jobStatus?.blob) return uploadBody.jobStatus.blob;
+      const jobId = uploadBody.jobId ?? uploadBody.jobStatus?.jobId;
+      if (!jobId) throw new Error("Bluesky uploadVideo returned no jobId");
+
+      // Poll video transcoding job up to ~30 seconds.
+      for (let attempt = 0; attempt < 15; attempt++) {
+        const statusRes = await http(
+          `${videoServiceUrl}/xrpc/app.bsky.video.getJobStatus?jobId=${encodeURIComponent(jobId)}`,
+          { signal: AbortSignal.timeout(15_000) },
+        );
+        if (!statusRes.ok) throw new Error(`Bluesky getJobStatus failed with HTTP ${statusRes.status}`);
+        const statusData = (await statusRes.json()) as {
+          jobStatus?: { state?: string; blob?: BlobRef; error?: string };
+        };
+        const st = statusData.jobStatus;
+        if (st?.blob) return st.blob;
+        if (st?.state === "JOB_STATE_FAILED") {
+          throw new Error(`Bluesky video processing failed: ${st.error ?? "unknown"}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      throw new Error("Timed out waiting for Bluesky video processing");
+    },
+
+    async createPost({ text, createdAt, links, reply, images, video, external }) {
+      const facets = extractFacets(text, links);
       const record: Record<string, unknown> = {
         $type: "app.bsky.feed.post",
         text,
@@ -197,7 +341,14 @@ export async function createPdsClient(options: {
       };
       if (facets.length > 0) record.facets = facets;
       if (reply) record.reply = reply;
-      if (images && images.length > 0) {
+      if (video) {
+        record.embed = {
+          $type: "app.bsky.embed.video",
+          video: video.blob,
+          ...(video.alt ? { alt: video.alt } : {}),
+          ...(video.aspectRatio ? { aspectRatio: video.aspectRatio } : {}),
+        };
+      } else if (images && images.length > 0) {
         record.embed = {
           $type: "app.bsky.embed.images",
           images: images.slice(0, MAX_BLUESKY_IMAGES).map(img => ({
@@ -205,6 +356,16 @@ export async function createPdsClient(options: {
             alt: img.alt,
             ...(img.aspectRatio ? { aspectRatio: img.aspectRatio } : {}),
           })),
+        };
+      } else if (external) {
+        record.embed = {
+          $type: "app.bsky.embed.external",
+          external: {
+            uri: external.uri,
+            title: external.title,
+            description: external.description,
+            ...(external.thumb ? { thumb: external.thumb } : {}),
+          },
         };
       }
       const res = await http(`${baseUrl}/xrpc/com.atproto.repo.createRecord`, {
@@ -252,16 +413,19 @@ export async function publishThread(
   input: {
     text: string;
     createdAt: string;
+    links?: TextLinkSpan[];
     replyTo?: { root: { uri: string; cid: string }; tail: { uri: string; cid: string } };
     images?: UploadedImage[];
+    video?: UploadedVideo;
+    external?: ExternalEmbed;
   },
 ): Promise<{
   posts: PostRef[];
   root: { uri: string; cid: string };
   tail: { uri: string; cid: string };
 }> {
-  const chunks = splitIntoThreadChunks(input.text);
-  const effectiveChunks = chunks.length > 0 ? chunks : [""];
+  const chunks = splitIntoThreadChunksWithLinks(input.text, input.links ?? []);
+  const effectiveChunks: ThreadChunk[] = chunks.length > 0 ? chunks : [{ text: "", links: [] }];
   const posts: PostRef[] = [];
 
   let root = input.replyTo?.root;
@@ -270,10 +434,13 @@ export async function publishThread(
   for (let i = 0; i < effectiveChunks.length; i++) {
     const reply: ReplyRef | undefined = root && parent ? { root, parent } : undefined;
     const created = await client.createPost({
-      text: effectiveChunks[i],
+      text: effectiveChunks[i].text,
+      links: effectiveChunks[i].links,
       createdAt: input.createdAt,
       reply,
       images: i === 0 ? input.images : undefined,
+      video: i === 0 ? input.video : undefined,
+      external: i === 0 ? input.external : undefined,
     });
     posts.push(created);
     if (!root) root = { uri: created.uri, cid: created.cid };

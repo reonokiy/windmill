@@ -7,8 +7,11 @@ import {
   type BlobRef,
   type PdsClient,
   type ReplyRef,
+  type TextLinkSpan,
   type UploadedImage,
+  type UploadedVideo,
 } from "../f/telegram-pds-sync/atproto.ts";
+import { isSafePublicUrl, parseOpenGraph, type ExternalEmbed } from "../f/telegram-pds-sync/og.ts";
 import { syncTelegramToPds } from "../f/telegram-pds-sync/sync.ts";
 import { loadState } from "../f/telegram-pds-sync/state.ts";
 import { selectBestPhoto, type TelegramUpdate } from "../f/telegram-pds-sync/telegram.ts";
@@ -61,9 +64,18 @@ function createMemoryBlobStore(): BlobStore {
 
 function createMockPds() {
   let seq = 0;
-  const created: Array<{ rkey: string; text: string; reply?: ReplyRef; images?: UploadedImage[] }> = [];
+  const created: Array<{
+    rkey: string;
+    text: string;
+    links?: TextLinkSpan[];
+    reply?: ReplyRef;
+    images?: UploadedImage[];
+    video?: UploadedVideo;
+    external?: ExternalEmbed;
+  }> = [];
   const deleted: string[] = [];
   const blobs: Uint8Array[] = [];
+  const videos: Array<{ bytes: Uint8Array; mimeType: string; filename: string }> = [];
 
   const client: PdsClient = {
     did: "did:plc:testuser",
@@ -76,10 +88,19 @@ function createMockPds() {
         size: bytes.byteLength,
       };
     },
-    async createPost({ text, reply, images }) {
+    async uploadVideo(bytes, mimeType, filename): Promise<BlobRef> {
+      videos.push({ bytes, mimeType, filename });
+      return {
+        $type: "blob",
+        ref: { $link: `bafk-video-${videos.length}` },
+        mimeType,
+        size: bytes.byteLength,
+      };
+    },
+    async createPost({ text, links, reply, images, video, external }) {
       seq++;
       const rkey = `rkey-${seq}`;
-      created.push({ rkey, text, reply, images });
+      created.push({ rkey, text, links, reply, images, video, external });
       return {
         uri: `at://did:plc:testuser/app.bsky.feed.post/${rkey}`,
         cid: `cid-${seq}`,
@@ -90,13 +111,16 @@ function createMockPds() {
       deleted.push(rkey);
     },
   };
-  return { client, created, deleted, blobs };
+  return { client, created, deleted, blobs, videos };
 }
 
 function createMockFetch(routes: {
   updates: TelegramUpdate[];
   files?: Record<string, { path: string; bytes: Uint8Array }>;
   deletedPublicIds?: Set<number>;
+  deletedPrivateIds?: Set<number>;
+  pages?: Record<string, { html: string; contentType?: string }>;
+  images?: Record<string, { bytes: Uint8Array; contentType?: string }>;
 }): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -114,6 +138,16 @@ function createMockFetch(routes: {
       if (!entry) return new Response("not found", { status: 404 });
       return new Response(new Blob([entry.bytes as BlobPart]), { status: 200 });
     }
+    if (url.endsWith("/setMessageReaction")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { message_id: number };
+      if (routes.deletedPrivateIds?.has(body.message_id)) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message to react not found" }),
+          { status: 400 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
     const embedMatch = url.match(/https:\/\/t\.me\/[^/]+\/(\d+)\?embed=1/);
     if (embedMatch) {
       const id = Number(embedMatch[1]);
@@ -121,6 +155,20 @@ function createMockFetch(routes: {
         return new Response('<div class="tgme_widget_message_error">Post not found</div>', { status: 200 });
       }
       return new Response('<div class="tgme_widget_message_text">ok</div>', { status: 200 });
+    }
+    if (routes.pages?.[url]) {
+      const page = routes.pages[url];
+      return new Response(page.html, {
+        status: 200,
+        headers: { "content-type": page.contentType ?? "text/html; charset=utf-8" },
+      });
+    }
+    if (routes.images?.[url]) {
+      const img = routes.images[url];
+      return new Response(new Blob([img.bytes as BlobPart]), {
+        status: 200,
+        headers: { "content-type": img.contentType ?? "image/jpeg" },
+      });
     }
     return new Response("unexpected url", { status: 500 });
   }) as unknown as typeof fetch;
@@ -357,5 +405,92 @@ describe("telegram-pds-sync", () => {
     );
     expect(skipSummary.created).toBe(0);
     expect(skipPds.created.length).toBe(0);
+  });
+
+  test("preserves text_link entities, builds OG link cards, uploads video, and detects private deletions", async () => {
+    expect(isSafePublicUrl("http://127.0.0.1/secret")).toBe(false);
+    expect(isSafePublicUrl("https://example.com/post")).toBe(true);
+    const og = parseOpenGraph(
+      '<meta property="og:title" content="Hello &amp; World"><meta property="og:description" content="Desc"><meta property="og:image" content="/cover.png">',
+      "https://example.com/post",
+    );
+    expect(og).toEqual({ title: "Hello & World", description: "Desc", imageUrl: "https://example.com/cover.png" });
+
+    const storage = createMemoryBlobStore();
+    const pds = createMockPds();
+    const thumbBytes = new Uint8Array([9, 8, 7]);
+    const videoBytes = new Uint8Array([1, 2, 3, 4, 5]);
+
+    const updates: TelegramUpdate[] = [
+      {
+        update_id: 40,
+        channel_post: {
+          message_id: 401,
+          date: 1700000400,
+          chat: { id: -1001234567890, type: "channel" },
+          text: "推荐看这篇文章很不错",
+          entities: [{ type: "text_link", offset: 3, length: 4, url: "https://example.com/article" }],
+        },
+      },
+      {
+        update_id: 41,
+        channel_post: {
+          message_id: 402,
+          date: 1700000410,
+          chat: { id: -1001234567890, type: "channel" },
+          caption: "Short clip",
+          video: { file_id: "vid-1", width: 1280, height: 720, mime_type: "video/mp4", file_size: 5 },
+        },
+      },
+    ];
+
+    const summary = await syncTelegramToPds(
+      { checkDeletedRecentCount: 0, enableLinkCards: true },
+      {
+        storage,
+        pdsClient: pds.client,
+        botToken,
+        channelId,
+        http: createMockFetch({
+          updates,
+          files: { "vid-1": { path: "videos/clip.mp4", bytes: videoBytes } },
+          pages: {
+            "https://example.com/article": {
+              html: '<meta property="og:title" content="Great Article"><meta property="og:description" content="Summary"><meta property="og:image" content="https://example.com/og.jpg">',
+            },
+          },
+          images: {
+            "https://example.com/og.jpg": { bytes: thumbBytes, contentType: "image/jpeg" },
+          },
+        }),
+      },
+    );
+
+    expect(summary.created).toBe(2);
+    expect(pds.created[0].links).toEqual([{ offset: 3, length: 4, url: "https://example.com/article" }]);
+    const facets = extractFacets(pds.created[0].text, pds.created[0].links);
+    expect(facets.length).toBe(1);
+    expect(facets[0].features[0]).toEqual({ $type: "app.bsky.richtext.facet#link", uri: "https://example.com/article" });
+    expect(pds.created[0].external?.title).toBe("Great Article");
+    expect(pds.created[0].external?.thumb?.ref.$link).toBe("bafk-blob-1");
+    expect(pds.videos.length).toBe(1);
+    expect(pds.created[1].video?.blob.ref.$link).toBe("bafk-video-1");
+
+    // Private channel delete detection via setMessageReaction probe (no channelUsername).
+    const delSummary = await syncTelegramToPds(
+      { checkDeletedRecentCount: 5 },
+      {
+        storage,
+        pdsClient: pds.client,
+        botToken,
+        channelId,
+        http: createMockFetch({
+          updates: [],
+          deletedPrivateIds: new Set([402]),
+        }),
+      },
+    );
+    expect(delSummary.deleted).toBe(1);
+    expect(pds.deleted).toEqual(["rkey-2"]);
   });
 });

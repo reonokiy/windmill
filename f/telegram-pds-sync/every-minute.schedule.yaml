@@ -10,5 +10,6 @@ args:
   forwardMode: attribute
   channelUsername: ''
   checkDeletedRecentCount: 20
+  enableLinkCards: true
 enabled: false
 no_flow_overlap: true

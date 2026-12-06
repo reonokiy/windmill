@@ -21,6 +21,8 @@ export type SyncedPost = {
   text: string;
   /** Photo file_ids last synced (so text-only edits don't re-upload blobs). */
   photoFileIds: string[];
+  /** Optional video/animation file_id last synced. */
+  videoFileId?: string;
   /** Original Telegram message timestamp (ISO-8601). */
   createdAt: string;
   /** Whether the post has been deleted on Bluesky after a Telegram deletion. */

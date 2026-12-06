@@ -6,11 +6,17 @@ self-hosted AT Protocol PDS (`https://pds.nokiy.net`).
 
 ## Features
 
-- **New posts & media groups**: Mirrors text and up to 4 photos per post
-  (automatically selecting the highest Telegram `PhotoSize` under Bluesky's
-  1 MB blob limit).
-- **Long-post threading**: Automatically splits posts longer than 300 graphemes
-  into chained Bluesky thread replies, preserving URL and `#hashtag` facets.
+- **New posts & media**: Mirrors text, up to 4 photos (including image
+  documents under 1 MB, automatically selecting the highest Telegram `PhotoSize`
+  within Bluesky's blob limit), and videos/GIFs up to 20 MB via Bluesky's
+  `video.bsky.app` service-auth upload pipeline (`app.bsky.embed.video`).
+- **Long-post threading & rich links**: Automatically splits posts longer than
+  300 graphemes into chained Bluesky thread replies, preserving Telegram
+  `text_link` entities, plain URLs, and `#hashtag` facets with exact UTF-8 byte
+  offsets.
+- **Link preview cards**: For link-only posts without images/video, fetches
+  OpenGraph title, description, and thumbnail (`app.bsky.embed.external`,
+  configurable via `enableLinkCards`).
 - **Reply sync**: Replies to earlier channel posts are threaded under the
   original Bluesky post's `root` and `tail`.
 - **Forward attribution (`forwardMode`)**:
@@ -24,10 +30,14 @@ self-hosted AT Protocol PDS (`https://pds.nokiy.net`).
     updated content (ATProto `app.bsky.feed.post` records are immutable).
   - `reply`: Keeps the original post and appends a `更正：` reply.
   - `ignore`: Ignores edits.
-- **Delete sync**: Telegram's Bot API does not push channel delete events. For
-  public channels (`channelUsername` set, or `telegramChannel` starting with
-  `@`), each run probes the most recent `checkDeletedRecentCount` synced posts
-  via `t.me/<username>/<id>?embed=1` and deletes removed posts from the PDS.
+- **Delete sync (public & private channels)**: Telegram's Bot API does not push
+  channel delete events. Each run probes the most recent
+  `checkDeletedRecentCount` synced posts:
+  - Public channels (`channelUsername` set, or `telegramChannel` starting with
+    `@`): probes `t.me/<username>/<id>?embed=1`.
+  - Private channels (`channelUsername` empty): probes with a no-op
+    `setMessageReaction(reaction: [])`, treating `message to react not found` as
+    deleted without altering existing messages.
 - **State persistence**: Stored at `apps/telegram-pds-sync/data/state.json` via
   `withBlob("telegram-pds-sync", ...)`.
 
